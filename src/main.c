@@ -1011,12 +1011,12 @@ static void redirect_output_to_app_log(void)
         flags |= O_TRUNC;
     int fd = open(path, flags, 0666);
     if (fd < 0) return;
-    fflush(stdout);
-    fflush(stderr);
+    // Called first thing in main(), before any I/O on stdout: line-buffer it
+    // so SDL/library output is not lost in a buffer when the process dies.
+    setvbuf(stdout, NULL, _IOLBF, 0);
     dup2(fd, STDOUT_FILENO);
     dup2(fd, STDERR_FILENO);
     close(fd);
-    setvbuf(stdout, NULL, _IOLBF, 0);
 }
 
 // ── Reconnect decision ────────────────────────────────────────────────────────

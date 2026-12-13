@@ -20,7 +20,8 @@
 
 /* Longest Opus frame is 120 ms: 5760 samples per channel at 48 kHz. */
 #define AUDIO_MAX_FRAME_SAMPLES 5760
-#define AUDIO_MAX_CHANNELS      8
+/* opus_decoder_create() handles mono and stereo only (the PS5 sends stereo). */
+#define AUDIO_MAX_CHANNELS      2
 
 /* ------------------------------------------------------------------------- */
 
@@ -64,6 +65,7 @@ static void audio_header_cb(ChiakiAudioHeader *header, void *user)
 
     if (header->channels == 0 || header->channels > AUDIO_MAX_CHANNELS || header->rate == 0) {
         app_log_always("[AUDIO] Unsupported audio header, audio disabled\n");
+        audio_close_output(ctx);
         return;
     }
 
@@ -154,9 +156,10 @@ static void audio_frame_cb(uint8_t *buf, size_t buf_size, void *user)
         app_log("[AUDIO] frame #%llu: %zu bytes in, %zu bytes fed\n",
                 (unsigned long long)ctx->frames, buf_size, size);
 
+    /* NOT_READY (1) is normal until NDL has loaded the media; log real errors. */
     int rc = SS4S_PlayerAudioFeed(ctx->player, data, size);
-    if (rc != SS4S_OK && ctx->feed_errors++ < 10)
-        app_log("[AUDIO] SS4S_PlayerAudioFeed rc=%d (%u)\n", rc, ctx->feed_errors);
+    if (rc < 0 && ctx->feed_errors++ < 10)
+        app_log_always("[AUDIO] SS4S_PlayerAudioFeed error rc=%d (%u)\n", rc, ctx->feed_errors);
 }
 
 AudioContext *audio_init(SS4S_Player *player, bool passthrough)
