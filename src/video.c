@@ -5,8 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Forward declaration — defined in main.c */
-extern void app_log(const char *fmt, ...);
+#include "app_log.h"
 // Set to true once we've received the first video sample.
 extern volatile bool g_have_video_frame;
 
@@ -35,6 +34,9 @@ struct VideoContext {
     uint64_t     frame_count;
     unsigned     reported_samples;
     unsigned     reported_mask;   // bitmask of distinct reported codec values (only for known CHIAKI_CODEC_* values)
+    bool         hdr_pending;     // HDR10 info not yet accepted by NDL
+    unsigned     hdr_attempts;
+    uint64_t     fed_frames;      // frames fed since open (never reset)
 };
 
 VideoContext *video_init(SS4S_Player *player, int width, int height, int fps, int chiaki_codec)
@@ -69,8 +71,43 @@ VideoContext *video_init(SS4S_Player *player, int width, int height, int fps, in
     app_log("[VIDEO/SS4S] PlayerVideoOpen OK  codec=%s %dx%d@%dfps\n",
             ctx->use_h265 ? "H265" : "H264", width, height, fps);
 
+    // HDR (video_codec "h265_hdr"): the PS5 sends HDR10 (PQ, BT.2020). Unless NDL
+    // gets HDR info, the TV stays in SDR and shows the PQ signal dim and flat.
+    // NDL only loads the media once audio and video are both open, and
+    // NDL_DirectVideoSetHDRInfo fails before that, so it is retried from the
+    // sample callback until accepted. Approach from markgyoni/chiaki-webos.
+    ctx->hdr_pending = (chiaki_codec == CHIAKI_CODEC_H265_HDR);
+
     ctx->opened = true;
     return ctx;
+}
+
+// The PS5 sends no mastering metadata over Remote Play: use typical HDR10
+// values (as moonlight-tv does when the host provides none). Units follow the
+// HEVC SEI: primaries and white point in 0.00002, max luminance in cd/m2,
+// min luminance in 0.0001 cd/m2.
+static bool video_try_set_hdr(VideoContext *ctx)
+{
+    static const SS4S_VideoHDRInfo hdr = {
+        .displayPrimariesX = { .r = 35400, .g = 8500,  .b = 6550 },  // BT.2020
+        .displayPrimariesY = { .r = 14600, .g = 39850, .b = 2300 },
+        .whitePointX = 15635, .whitePointY = 16450,                  // D65
+        .maxDisplayMasteringLuminance = 1000,
+        .minDisplayMasteringLuminance = 50,
+        .maxContentLightLevel = 1000,
+        .maxPicAverageLightLevel = 400,
+        .transferCharacteristics = 16,   // SMPTE ST 2084 (PQ)
+        .colorPrimaries = 9,             // BT.2020
+        .matrixCoefficients = 9,         // BT.2020 non-constant luminance
+        .videoFullRange = 0,
+    };
+    ctx->hdr_attempts++;
+    bool ok = SS4S_PlayerVideoSetHDRInfo(ctx->player, &hdr);
+    if (ok || ctx->hdr_attempts == 1 || ctx->hdr_attempts % 10 == 0)
+        app_log_always("[VIDEO] HDR10 info attempt %u (frame %llu): %s\n",
+                       ctx->hdr_attempts, (unsigned long long)ctx->fed_frames,
+                       ok ? "accepted" : "refused, will retry");
+    return ok;
 }
 
 void video_fini(VideoContext *ctx)
@@ -154,6 +191,17 @@ bool video_sample_cb(uint8_t *buf, unsigned int buf_size, int codec, bool is_key
     if (ctx->frame_count <= 5 || ctx->frame_count % 600 == 0) {
         app_log("[VIDEO/SS4S] frame=%llu  size=%u  keyframe=%d\n",
                 (unsigned long long)ctx->frame_count, buf_size, is_keyframe);
+    }
+
+    // HDR info: try every 30 frames (about 0.5 s), give up after 120 tries.
+    ctx->fed_frames++;
+    if (ctx->hdr_pending && ctx->fed_frames % 30 == 1) {
+        if (video_try_set_hdr(ctx)) {
+            ctx->hdr_pending = false;
+        } else if (ctx->hdr_attempts >= 120) {
+            ctx->hdr_pending = false;
+            app_log_always("[VIDEO] HDR10 info never accepted - the picture stays in SDR\n");
+        }
     }
 
     int rc = SS4S_PlayerVideoFeed(ctx->player, buf, (size_t)buf_size, flags);
