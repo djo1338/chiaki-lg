@@ -37,6 +37,9 @@
 #define BTN_DPAD_LEFT  0x222
 #define BTN_DPAD_RIGHT 0x223
 #endif
+#ifndef BUS_VIRTUAL
+#define BUS_VIRTUAL    0x06
+#endif
 #ifndef BTN_RECORD
 #define BTN_RECORD     0x167   /* Xbox Series X|S capture/share button */
 #endif
@@ -527,6 +530,15 @@ static bool is_gamepad(int fd, const char *name)
         return false;
     }
 
+    // Skip software devices (BUS_VIRTUAL), such as webOS 11's "Smart Remote RCU
+    // Input": it claims every key and ABS_X/Y, so it passed the checks below and
+    // was grabbed and read as a gamepad. Real pads come over USB or Bluetooth.
+    struct input_id id;
+    if (ioctl(fd, EVIOCGID, &id) == 0 && id.bustype == BUS_VIRTUAL) {
+        app_log("[INPUT] Skipping virtual device: \"%s\"\n", name);
+        return false;
+    }
+
     uint8_t keybits[(KEY_MAX + 7) / 8];
     memset(keybits, 0, sizeof(keybits));
     ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits);
@@ -613,8 +625,11 @@ static void open_gamepads(InputContext *ctx)
                 if (rx_rest_min && !z_rest_min)      pad->ps_layout = 1;
                 else if (z_rest_min && !rx_rest_min) pad->ps_layout = 2;
             }
+            // Undecided (a trigger held at launch, or no report yet): use the
+            // hid-playstation layout of current kernels (webOS 11: Linux 6.12).
+            if (pad->ps_layout == 0) pad->ps_layout = 2;
             app_log_always("[INPUT] Sony pad \"%s\": face buttons physical, trigger layout=%d "
-                           "(1=RX/RY, 2=Z/RZ, 0=legacy)\n", devname, pad->ps_layout);
+                           "(1=RX/RY, 2=Z/RZ)\n", devname, pad->ps_layout);
         }
 
         // EVIOCGRAB: take exclusive ownership.
