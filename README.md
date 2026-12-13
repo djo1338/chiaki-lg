@@ -121,7 +121,7 @@ Most settings are managed through the in-app Settings screen. You can also edit 
 | `video_height` | int | `1080` | Stream height |
 | `video_fps` | int | `60` | Stream frame rate |
 | `video_bitrate` | int | `15000` | Target bitrate in kbps |
-| `video_codec` | string | `"h265"` | `"h265"`, `"h265_hdr"`, or `"h264"` (PS4 always uses H.264) |
+| `video_codec` | string | `"h265"` | `"h265"`, `"h265_hdr"`, or `"h264"` (PS4 always uses H.264). With `"h265_hdr"` the app sends HDR10 info to the TV once the picture starts; HDR must also be on in the PS5's video output settings |
 | `audio_volume` | int | `100` | Audio volume (0–100) |
 | `audio_codec` | string | `"pcm"` | `"pcm"`: Opus decoded in the app and sent to NDL as PCM (default, required on webOS 11). `"opus"`: raw Opus passthrough to NDL (v0.1.2 behaviour). |
 | `wakeup` | bool | `false` | Send wakeup packets before connecting |
@@ -148,6 +148,8 @@ Paste the value (beginning with `v3.`) into `psn_refresh_token` in `config.json`
 Connect a gamepad via Bluetooth or USB. Supported controllers include DualSense, DualShock 4, Xbox Wireless Controller, and most HID-compliant gamepads.
 
 The app uses direct evdev access with `EVIOCGRAB` to take exclusive control of the gamepad at the kernel level, preventing webOS from intercepting buttons (B→Back, A→OK, Guide→Home).
+
+Rumble from the console is sent through the kernel's force feedback (`FF_RUMBLE`) when the pad's driver supports it (DualShock 4 and DualSense on `hid-playstation`, Xbox pads on `xpad`). The log says per pad whether rumble is available.
 
 The TV remote is not forwarded to the PS5 as controller input. During streaming it serves only:
 
@@ -303,6 +305,14 @@ The IPK is output to `build-webos/*.ipk`.
 
 ---
 
+## Credits
+
+- [chiaki-ng](https://github.com/streetpea/chiaki-ng) and the original [Chiaki](https://git.sr.ht/~thestr4ng3r/chiaki): the Remote Play library.
+- [chiaki-lg](https://github.com/TacticalBill/chiaki-lg) by TacticalBill: the webOS app this fork starts from.
+- [chiaki-webos](https://github.com/markgyoni/chiaki-webos) by markgyoni: HDR10 signalling to NDL (retry until the media is loaded, default HDR10 values) and the idea of rumble through kernel force feedback.
+- [DanielSPacheco/chiaki-lg](https://github.com/DanielSPacheco/chiaki-lg): DualShock 4 / DualSense button and trigger mapping, touchpad forwarding.
+- [SS4S](https://github.com/mariotaku/ss4s) from moonlight-tv: picture and sound output.
+
 ## License
 
-AGPL-3.0 — same as [chiaki-ng](https://github.com/streetpea/chiaki-ng), on which this project is based.
+[GNU AGPL v3](LICENSE) with the OpenSSL exception, the same as [chiaki-ng](https://github.com/streetpea/chiaki-ng), on which this project is based.
