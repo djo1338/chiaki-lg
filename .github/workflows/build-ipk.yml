@@ -1,0 +1,100 @@
+# Cross-compiles the webOS .ipk on GitHub Actions (no local build needed).
+# Based on the workflow of DanielSPacheco/chiaki-lg (green on 2026-11-30),
+# with pinned dependencies and a pre-release per run, so the .ipk and the
+# build log can be downloaded without a GitHub login.
+name: build-ipk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: write
+
+env:
+  CHIAKI_NG_REF: v1.10.0
+  SS4S_SHA: dfba721b85420ccabf91dac65be73984bf1865f9   # mariotaku/ss4s, 2026-08-17
+  SDK_URL: https://github.com/openlgtv/buildroot-nc4/releases/download/2026.08-webos/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz
+  ARES_PACKAGE_DEB: https://github.com/webosbrew/ares-cli-rs/releases/download/v0.7.0/ares-package_0.7.0-1_amd64.deb
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: chiaki-lg
+
+      - name: Host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config wget git python3 python3-pip \
+            autoconf automake libtool nasm yasm bzip2 unzip curl protobuf-compiler
+          pip3 install --break-system-packages nanopb protobuf
+
+      - name: chiaki-ng ${{ env.CHIAKI_NG_REF }} (with submodules)
+        run: git clone --depth 1 --branch "$CHIAKI_NG_REF" --recurse-submodules --shallow-submodules https://github.com/streetpea/chiaki-ng.git chiaki-ng
+
+      - name: ss4s (pinned)
+        run: |
+          git init -q chiaki-lg/third-party/ss4s
+          cd chiaki-lg/third-party/ss4s
+          git remote add origin https://github.com/mariotaku/ss4s.git
+          git fetch -q --depth 1 origin "$SS4S_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='-- ss4s %H %ci %s'
+
+      - name: Cache webOS SDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/webos-sdk
+          key: webos-sdk-${{ hashFiles('chiaki-lg/.github/workflows/build-ipk.yml') }}
+
+      - name: webOS SDK toolchain
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/webos-sdk" && cd "$HOME/webos-sdk"
+          curl -fsSL -o sdk.tar.gz "$SDK_URL"
+          tar xzf sdk.tar.gz && rm sdk.tar.gz
+          cd arm-webos-linux-gnueabi_sdk-buildroot && ./relocate-sdk.sh
+
+      - name: ares-package
+        run: |
+          curl -fsSL -o ares-package.deb "$ARES_PACKAGE_DEB"
+          sudo apt-get install -y ./ares-package.deb
+          which ares-package
+
+      - name: Build
+        shell: bash
+        run: |
+          export TOOLCHAIN_DIR=$HOME/webos-sdk/arm-webos-linux-gnueabi_sdk-buildroot
+          cd chiaki-lg
+          ./build-webos.sh ../chiaki-ng 2>&1 | tee build.log
+
+      - name: Publish pre-release (ipk + build log)
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          cd chiaki-lg
+          tag="ci-${GITHUB_RUN_NUMBER}"
+          files=()
+          for f in build-webos/*.ipk; do [[ -f "$f" ]] && files+=("$f"); done
+          [[ -f build.log ]] && files+=(build.log)
+          notes="Build ${JOB_STATUS}, branch ${GITHUB_REF_NAME}, commit ${GITHUB_SHA}"
+          for f in build-webos/*.ipk; do [[ -f "$f" ]] && notes+=$'\n'"sha256 $(sha256sum "$f")"; done
+          gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "CI ${GITHUB_RUN_NUMBER} - ${GITHUB_REF_NAME} - ${JOB_STATUS}" --notes "$notes"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ipk-and-log
+          path: |
+            chiaki-lg/build-webos/*.ipk
+            chiaki-lg/build.log
