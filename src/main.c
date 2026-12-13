@@ -66,7 +66,7 @@ volatile bool g_have_video_frame = false;
 
 // Global log file — accessible via app_log() from audio.c / video.c
 FILE *g_log_file   = NULL;
-int   g_log_level  = 0x1c;  // default: INFO|WARNING|ERROR until config loads
+int   g_log_level  = 0x07;  // default: ERROR|WARNING|INFO until config loads
 
 // ── Shared log helpers ────────────────────────────────────────────────────────
 
@@ -105,7 +105,7 @@ void app_log(const char *fmt, ...)
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 
-// ChiakiLogLevel is a BITMASK: DEBUG=1, VERBOSE=2, INFO=4, WARNING=8, ERROR=16.
+// ChiakiLogLevel is a BITMASK: ERROR=1, WARNING=2, INFO=4, VERBOSE=8, DEBUG=16.
 static const char *chiaki_level_str(ChiakiLogLevel level)
 {
     switch (level) {

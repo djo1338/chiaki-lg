@@ -21,7 +21,7 @@ typedef struct {
     int      wakeup_delay_ms;
     bool     sleep_on_exit;
     char    *ss4s_module;
-    int      log_level;         // chiaki bitmask: DEBUG=1 VERBOSE=2 INFO=4 WARNING=8 ERROR=16
+    int      log_level;         // chiaki bitmask: ERROR=1 WARNING=2 INFO=4 VERBOSE=8 DEBUG=16
     // PSN cloud wakeup — needed when PS5 ignores local UDP wakeup (port 987).
     // Copy from: %APPDATA%\Roaming\Chiaki\Chiaki.conf  →  psn_refresh_token = v3.xxxxx
     char    *psn_refresh_token; // long-lived OAuth2 refresh token (optional)
