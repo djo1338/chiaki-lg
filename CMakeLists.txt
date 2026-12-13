@@ -150,6 +150,17 @@ target_include_directories(chiaki-webos PRIVATE
     ${JSONC_INCLUDE_DIRS}
 )
 
+# audio.c decodes Opus itself: link the static libopus we cross-compiled,
+# never a TV-side libopus.so that may not exist.
+if(EXISTS "${WEBOS_STAGING_DIR}/lib/libopus.a")
+    set(CHIAKI_WEBOS_OPUS_LIB "${WEBOS_STAGING_DIR}/lib/libopus.a")
+else()
+    set(CHIAKI_WEBOS_OPUS_LIB opus)
+endif()
+
+# Unwind tables so the crash handler's backtrace() can walk our frames.
+target_compile_options(chiaki-webos PRIVATE -funwind-tables)
+
 target_link_libraries(chiaki-webos PRIVATE
     chiaki-lib
     ss4s
@@ -157,7 +168,7 @@ target_link_libraries(chiaki-webos PRIVATE
     ${JSONC_LIBRARIES}
     OpenSSL::SSL
     OpenSSL::Crypto
-    opus
+    ${CHIAKI_WEBOS_OPUS_LIB}
     m pthread dl atomic
 )
 

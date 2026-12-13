@@ -1,11 +1,10 @@
 #include "audio.h"
+#include "app_log.h"
 #include "stats.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Forward declaration — defined in main.c, shared via app_log.h */
-extern void app_log(const char *fmt, ...);
+#include <opus/opus.h>
 
 /* ------------------------------------------------------------------------- */
 /* SS4S compatibility layer                                                   */
@@ -19,81 +18,160 @@ extern void app_log(const char *fmt, ...);
 #endif
 #endif
 
+/* Longest Opus frame is 120 ms: 5760 samples per channel at 48 kHz. */
+#define AUDIO_MAX_FRAME_SAMPLES 5760
+#define AUDIO_MAX_CHANNELS      8
+
 /* ------------------------------------------------------------------------- */
 
 struct AudioContext {
     SS4S_Player *player;
+    bool         passthrough;   /* true: raw Opus to NDL; false: decode to PCM */
     bool         opened;
     int          channels;
+    int          rate;
+
+    OpusDecoder *decoder;
+    int16_t     *pcm;           /* AUDIO_MAX_FRAME_SAMPLES * channels */
+    unsigned     decode_errors;
+    unsigned     feed_errors;
+    uint64_t     frames;
 };
 
-/* ChiakiAudioSink.header_cb signature:
- *   void (*)(ChiakiAudioHeader *header, void *user)
- */
+static void audio_close_output(AudioContext *ctx)
+{
+    if (ctx->opened) {
+        SS4S_PlayerAudioClose(ctx->player);
+        ctx->opened = false;
+    }
+    if (ctx->decoder) {
+        opus_decoder_destroy(ctx->decoder);
+        ctx->decoder = NULL;
+    }
+    free(ctx->pcm);
+    ctx->pcm = NULL;
+}
+
+/* ChiakiAudioSink.header_cb: called at the start of every session (also after
+ * an auto-reconnect), from the chiaki audio receiver thread. */
 static void audio_header_cb(ChiakiAudioHeader *header, void *user)
 {
     AudioContext *ctx = (AudioContext *)user;
 
-    app_log("[AUDIO/SS4S] Header: rate=%u ch=%u bits=%u frame_size=%u\n",
-            header->rate, header->channels, header->bits, header->frame_size);
+    app_log_always("[AUDIO] Header: rate=%u ch=%u bits=%u frame_size=%u mode=%s\n",
+                   header->rate, header->channels, header->bits, header->frame_size,
+                   ctx->passthrough ? "opus-passthrough" : "pcm");
 
-    ctx->channels = header->channels;  /* kept for reference / future use */
+    if (header->channels == 0 || header->channels > AUDIO_MAX_CHANNELS || header->rate == 0) {
+        app_log_always("[AUDIO] Unsupported audio header, audio disabled\n");
+        return;
+    }
 
-    SS4S_AudioInfo info = {
-        .codec         = SS4S_AUDIO_OPUS,
-        .numOfChannels = (int)header->channels,
-        .sampleRate    = (int)header->rate,
-        .appName       = "org.homebrew.chiaki",
-    };
+    /* Same format as the running output: keep it, just reset the decoder. */
+    if (ctx->opened && ctx->channels == (int)header->channels && ctx->rate == (int)header->rate) {
+        if (ctx->decoder)
+            opus_decoder_ctl(ctx->decoder, OPUS_RESET_STATE);
+        app_log("[AUDIO] Output already open with the same format, reused\n");
+        return;
+    }
 
+    audio_close_output(ctx);
+    ctx->channels = (int)header->channels;
+    ctx->rate     = (int)header->rate;
+    ctx->decode_errors = 0;
+    ctx->feed_errors   = 0;
+    ctx->frames        = 0;
+
+    SS4S_AudioInfo info;
+    memset(&info, 0, sizeof(info));
+    info.numOfChannels   = ctx->channels;
+    info.sampleRate      = ctx->rate;
+    info.samplesPerFrame = (int)header->frame_size;
+    info.appName         = "org.homebrew.chiaki";
+
+    if (ctx->passthrough) {
+        info.codec = SS4S_AUDIO_OPUS;
+    } else {
+        int err = OPUS_OK;
+        ctx->decoder = opus_decoder_create(ctx->rate, ctx->channels, &err);
+        if (!ctx->decoder || err != OPUS_OK) {
+            app_log_always("[AUDIO] opus_decoder_create(%d Hz, %d ch) failed: %s\n",
+                           ctx->rate, ctx->channels, opus_strerror(err));
+            ctx->decoder = NULL;
+            return;
+        }
+        ctx->pcm = malloc(sizeof(int16_t) * AUDIO_MAX_FRAME_SAMPLES * (size_t)ctx->channels);
+        if (!ctx->pcm) {
+            app_log_always("[AUDIO] PCM buffer allocation failed\n");
+            audio_close_output(ctx);
+            return;
+        }
+        info.codec = SS4S_AUDIO_PCM_S16LE;
+    }
+
+    app_log_always("[AUDIO] SS4S_PlayerAudioOpen codec=%s ch=%d rate=%d\n",
+                   ctx->passthrough ? "OPUS" : "PCM_S16LE", info.numOfChannels, info.sampleRate);
     int rc = SS4S_PlayerAudioOpen(ctx->player, &info);
     if (rc == SS4S_OK) {
         ctx->opened = true;
-        app_log("[AUDIO/SS4S] PlayerAudioOpen OK  ch=%d rate=%d\n",
-                info.numOfChannels, info.sampleRate);
+        app_log_always("[AUDIO] SS4S_PlayerAudioOpen OK\n");
     } else {
-        app_log("[AUDIO/SS4S] PlayerAudioOpen FAILED rc=%d\n", rc);
+        app_log_always("[AUDIO] SS4S_PlayerAudioOpen FAILED rc=%d\n", rc);
+        audio_close_output(ctx);
     }
 }
 
-/* ChiakiAudioSink.frame_cb — actual typedef: ChiakiAudioSinkFrame
- *   void (*)(unsigned char *buf, unsigned int samples_count, void *user)
- *
- * chiaki passes raw Opus-encoded packets — it does NOT decode to PCM first.
- * samples_count is the BYTE COUNT of the Opus packet (not a PCM sample count).
- * Evidence: audio header reports frame_size=480 (10ms at 48kHz) but
- * samples_count=80 in the callback — 80 is a typical Opus packet byte size,
- * not a sample count.
- *
- * NDL on webOS has native Opus hardware decoding, so we feed raw Opus bytes
- * directly with codec SS4S_AUDIO_OPUS.
- */
-static void audio_frame_cb(unsigned char *buf, unsigned int samples_count, void *user)
+/* ChiakiAudioSink.frame_cb: one raw Opus packet per call (buf_size is a byte
+ * count, not a sample count). */
+static void audio_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 {
     AudioContext *ctx = (AudioContext *)user;
 
-    if (!ctx->opened || !buf || samples_count == 0) return;
+    if (!ctx->opened || !buf || buf_size == 0) return;
 
-    // Stats overlay counters (callback thread)
-    atomic_fetch_add_explicit(&g_stream_stats.audio_bytes, (uint64_t)samples_count, memory_order_relaxed);
+    // Stats overlay counters (callback thread): encoded bytes received
+    atomic_fetch_add_explicit(&g_stream_stats.audio_bytes, (uint64_t)buf_size, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_stream_stats.audio_packets, 1, memory_order_relaxed);
 
-    /* samples_count IS the byte count of the raw Opus packet — feed it directly. */
-    SS4S_PlayerAudioFeed(ctx->player, buf, (size_t)samples_count);
+    const unsigned char *data = buf;
+    size_t size = buf_size;
+
+    if (!ctx->passthrough) {
+        int samples = opus_decode(ctx->decoder, buf, (opus_int32)buf_size,
+                                  ctx->pcm, AUDIO_MAX_FRAME_SAMPLES, 0);
+        if (samples < 0) {
+            if (ctx->decode_errors++ < 10)
+                app_log_always("[AUDIO] opus_decode failed (%u): %s\n",
+                               ctx->decode_errors, opus_strerror(samples));
+            return;
+        }
+        data = (const unsigned char *)ctx->pcm;
+        size = (size_t)samples * (size_t)ctx->channels * sizeof(int16_t);
+    }
+
+    ctx->frames++;
+    if (ctx->frames <= 3)
+        app_log("[AUDIO] frame #%llu: %zu bytes in, %zu bytes fed\n",
+                (unsigned long long)ctx->frames, buf_size, size);
+
+    int rc = SS4S_PlayerAudioFeed(ctx->player, data, size);
+    if (rc != SS4S_OK && ctx->feed_errors++ < 10)
+        app_log("[AUDIO] SS4S_PlayerAudioFeed rc=%d (%u)\n", rc, ctx->feed_errors);
 }
 
-AudioContext *audio_init(SS4S_Player *player)
+AudioContext *audio_init(SS4S_Player *player, bool passthrough)
 {
     AudioContext *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     ctx->player = player;
+    ctx->passthrough = passthrough;
     return ctx;
 }
 
 void audio_fini(AudioContext *ctx)
 {
     if (!ctx) return;
-    if (ctx->opened) SS4S_PlayerAudioClose(ctx->player);
+    audio_close_output(ctx);
     free(ctx);
 }
 

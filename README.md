@@ -14,7 +14,7 @@ Streams PS4/PS5 Remote Play directly to your LG webOS TV.
 - **PS4 and PS5 Remote Play** over local network
 - **1080p60 streaming** with H.265, H.265 HDR, or H.264 video codecs
 - **Hardware video decode** via webOS NDL (direct media pipeline) — video is decoded on a dedicated hardware plane below the app surface, not software-rendered
-- **Native Opus audio passthrough** — raw Opus packets fed directly to webOS NDL hardware decoder (no software decode step)
+- **Opus audio decoded in the app** — Opus packets are decoded with libopus and fed to webOS NDL as PCM, like Moonlight does (raw Opus passthrough crashes NDL on webOS 11; still available with `"audio_codec": "opus"`)
 - **Minimal built-in GUI** — a lightweight launcher screen on every launch lets you enter your PS5's IP, import your chiaki-ng config, adjust settings, and connect
 - **Full gamepad support** — DualSense, DualShock 4, Xbox Wireless Controller, and other Bluetooth/USB gamepads via direct evdev with exclusive grab (`EVIOCGRAB`)
 - **chiaki-ng settings import** — drop a `chiaki-ng-Default.ini` export file onto the TV to auto-import registration credentials (PS5 IP still required)
@@ -123,6 +123,7 @@ Most settings are managed through the in-app Settings screen. You can also edit 
 | `video_bitrate` | int | `15000` | Target bitrate in kbps |
 | `video_codec` | string | `"h265"` | `"h265"`, `"h265_hdr"`, or `"h264"` (PS4 always uses H.264) |
 | `audio_volume` | int | `100` | Audio volume (0–100) |
+| `audio_codec` | string | `"pcm"` | `"pcm"`: Opus decoded in the app and sent to NDL as PCM (default, required on webOS 11). `"opus"`: raw Opus passthrough to NDL (v0.1.2 behaviour). |
 | `wakeup` | bool | `false` | Send wakeup packets before connecting |
 | `ps5_mac` | string | `""` | PS5 MAC address (used for Wake-on-LAN) |
 | `wakeup_delay_ms` | int | `60000` | Max time (ms) to wait for PS5 to wake |
@@ -161,7 +162,7 @@ The TV remote is not forwarded to the PS5 as controller input. During streaming 
 
 ## Logs
 
-Logs are written to `/tmp/chiaki.log` on the TV (cleared on each launch).
+Logs are written to `/tmp/chiaki.log` on the TV (cleared on each launch). That `/tmp` is private to the app, so the same output (plus SS4S/NDL messages and a backtrace on crash) also goes to `run.log` in the app folder, readable over SSH. If the app cannot create it, run `touch run.log && chmod 666 run.log` there once.
 
 ```bash
 # Stream logs live
@@ -209,7 +210,7 @@ H.264/H.265 NAL units from the chiaki-ng callback are fed directly to `SS4S_Play
 
 ### Audio pipeline
 
-Raw Opus packets from the chiaki-ng audio callback are fed directly to `SS4S_PlayerAudioFeed()` with codec `SS4S_AUDIO_OPUS`. webOS NDL has native Opus hardware decoding — there is no software decode step.
+Opus packets from the chiaki-ng audio callback are decoded with libopus (statically linked) and fed to `SS4S_PlayerAudioFeed()` as `SS4S_AUDIO_PCM_S16LE`, which is also what SS4S itself prefers for stereo. Feeding raw Opus (`SS4S_AUDIO_OPUS`, `"audio_codec": "opus"`) makes `NDL_DirectMediaLoad` crash on webOS 11.
 
 ### Input pipeline
 

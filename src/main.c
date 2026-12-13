@@ -8,12 +8,15 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/select.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <ctype.h>
+#include <execinfo.h>
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
@@ -180,18 +183,36 @@ static void sig_handler(int sig)
 
 // ── Wakeup ────────────────────────────────────────────────────────────────────
 
+// The LAN wakeup credential is the Remote Play registration key, not the PSN
+// account ID (issue #8). rp_regist_key is an 8-char hex string padded with
+// NULs to 16 bytes; chiaki-ng parses that string as a base-16 number
+// (DiscoveryManager::SendWakeup). registered_key in config.json is the base64
+// of those 16 bytes.
+static bool wakeup_credential_from_regist_key(const char *regist_key_b64, uint64_t *out)
+{
+    if (!regist_key_b64 || !regist_key_b64[0]) return false;
+    uint8_t key[CHIAKI_SESSION_AUTH_SIZE + 1];
+    size_t key_len = CHIAKI_SESSION_AUTH_SIZE;
+    if (chiaki_base64_decode(regist_key_b64, strlen(regist_key_b64), key, &key_len) != CHIAKI_ERR_SUCCESS)
+        return false;
+    key[key_len] = '\0';
+    size_t hex_len = strnlen((const char *)key, key_len);
+    if (hex_len == 0 || hex_len > 8) return false;
+    for (size_t i = 0; i < hex_len; i++)
+        if (!isxdigit(key[i])) return false;
+    *out = (uint64_t)strtoull((const char *)key, NULL, 16);
+    return true;
+}
+
 static void do_wakeup(AppConfig *cfg, ChiakiLog *log)
 {
-    uint8_t account_id[8];
-    size_t decoded_len = sizeof(account_id);
-    if (chiaki_base64_decode(cfg->psn_account_id_b64,
-                             strlen(cfg->psn_account_id_b64),
-                             account_id, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    uint64_t credential = 0;
+    if (!wakeup_credential_from_regist_key(cfg->registered_key_b64, &credential))
     {
-        app_log_always("[WAKEUP] Failed to decode psn_account_id — check config\n");
+        app_log_always("[WAKEUP] registered_key is missing or invalid — cannot send LAN wakeup\n");
         return;
     }
-    uint64_t credential = *(uint64_t *)account_id;
+    app_log_always("[WAKEUP] Using the registration key as wakeup credential\n");
 
     // Send unicast to the PS5's IP address.
     app_log("[WAKEUP] Sending packet (unicast) to %s\n", cfg->host);
@@ -848,50 +869,37 @@ static void do_psn_wakeup(AppConfig *cfg, ChiakiLog *log)
 static const char *detect_webos_ss4s_module(void)
 {
     // ── Primary: /var/run/nyx/os_info.json ───────────────────────────────────
-    // Present on every webOS device. Contains "core_os_release":"X.Y.Z".
+    // Present on every webOS device. The file is larger than 512 bytes on
+    // recent firmware (webOS 11: "webos_release":"11.2.0" sits past offset
+    // 512), so parse it whole with json-c instead of a fixed-size buffer.
     static const char *nyx_paths[] = {
         "/var/run/nyx/os_info.json",
         "/etc/nyx/os_info.json",
         NULL
     };
+    static const char *keys[] = { "webos_release", "core_os_release", NULL };
     for (int pi = 0; nyx_paths[pi]; pi++) {
-        FILE *f = fopen(nyx_paths[pi], "r");
-        if (!f) continue;
-        char buf[512];
-        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-        fclose(f);
-        buf[n] = '\0';
-
-        // Look for "core_os_release":"X..." or "webos_release":"X..."
-        static const char *keys[] = {
-            "core_os_release", "webos_release", "release", NULL
-        };
-        for (int ki = 0; keys[ki]; ki++) {
-            char *p = strstr(buf, keys[ki]);
-            if (!p) continue;
-            p = strchr(p, ':');
-            if (!p) continue;
-            // Skip : whitespace "
-            while (*p && (*p == ':' || *p == ' ' || *p == '"')) p++;
-            int major = atoi(p);
-            if (major >= 5) {
-                app_log_always("[AUTO] webOS %d detected via %s — using ndl-webos5\n",
-                               major, nyx_paths[pi]);
-                return "ndl-webos5";
-            }
-            if (major == 4) {
-                app_log_always("[AUTO] webOS %d detected via %s — using ndl-webos4\n",
-                               major, nyx_paths[pi]);
-                return "ndl-webos4";
-            }
-            if (major > 0) {
-                // webOS 3 or unknown old version — ndl-webos4 is the safer bet
-                // (esplayer backend is not supported in this build)
-                app_log_always("[AUTO] webOS %d detected via %s — defaulting ndl-webos4\n",
-                               major, nyx_paths[pi]);
-                return "ndl-webos4";
-            }
+        struct json_object *root = json_object_from_file(nyx_paths[pi]);
+        if (!root) continue;
+        int major = 0;
+        const char *found_key = NULL, *found_val = NULL;
+        for (int ki = 0; keys[ki] && major <= 0; ki++) {
+            struct json_object *v;
+            if (!json_object_object_get_ex(root, keys[ki], &v)) continue;
+            const char *str = json_object_get_string(v);
+            if (!str) continue;
+            major = atoi(str);
+            found_key = keys[ki];
+            found_val = str;
         }
+        if (major > 0) {
+            const char *module = major >= 5 ? "ndl-webos5" : "ndl-webos4";
+            app_log_always("[AUTO] webOS %d detected via %s (%s=%s) — using %s\n",
+                           major, nyx_paths[pi], found_key, found_val, module);
+            json_object_put(root);
+            return module;
+        }
+        json_object_put(root);
         app_log_always("[AUTO] Could not parse version from %s\n", nyx_paths[pi]);
     }
 
@@ -924,6 +932,91 @@ static const char *detect_webos_ss4s_module(void)
     // ── Final fallback ───────────────────────────────────────────────────────
     app_log_always("[AUTO] webOS version unknown — defaulting to ndl-webos5\n");
     return "ndl-webos5";
+}
+
+// Turns "auto" (or an empty value) into a real SS4S module name. Must run
+// again after the launcher UI: ui_reload_cfg() reloads config.json, which
+// brings "auto" back, and SS4S has no module named "auto" (crash at Connect).
+static void resolve_ss4s_module(AppConfig *cfg)
+{
+    if (!cfg->ss4s_module || !cfg->ss4s_module[0] || strcmp(cfg->ss4s_module, "auto") == 0) {
+        free(cfg->ss4s_module);
+        cfg->ss4s_module = strdup(detect_webos_ss4s_module());
+    }
+    // SS4S reads SS4S_MODULE from the environment internally — keep it in sync.
+    setenv("SS4S_MODULE", cfg->ss4s_module, 1);
+}
+
+// SS4S logs (NDL load, audio/video open) go to the app log, one line each.
+static void ss4s_log_cb(SS4S_LogLevel level, const char *tag, const char *fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (level <= SS4S_LogLevelWarn)
+        app_log_always("[SS4S.%s] %s\n", tag ? tag : "?", line);
+    else
+        app_log("[SS4S.%s] %s\n", tag ? tag : "?", line);
+}
+
+// Fatal signal: write the signal, the faulting address and a backtrace to the
+// log (and stderr) before dying, so a crash inside NDL leaves a trace.
+static void crash_handler(int sig, siginfo_t *si, void *uctx)
+{
+    (void)uctx;
+    char msg[128];
+    int n = snprintf(msg, sizeof(msg), "\n[CRASH] signal %d, fault address %p — backtrace:\n",
+                     sig, si ? si->si_addr : NULL);
+    void *frames[48];
+    int count = backtrace(frames, 48);
+    int fds[2] = { g_log_file ? fileno(g_log_file) : -1, STDERR_FILENO };
+    for (int i = 0; i < 2; i++) {
+        if (fds[i] < 0) continue;
+        if (n > 0) (void)!write(fds[i], msg, (size_t)n);
+        backtrace_symbols_fd(frames, count, fds[i]);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void install_crash_handler(void)
+{
+    void *warmup[2];
+    backtrace(warmup, 2);   // loads libgcc_s now, not inside the handler
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS,  &sa, NULL);
+    sigaction(SIGILL,  &sa, NULL);
+    sigaction(SIGFPE,  &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+}
+
+// The app's /tmp is private to its jail, so /tmp/chiaki.log cannot be read
+// over SSH. Send stdout/stderr (app log, SS4S/NDL messages, crash trace) to
+// run.log in the app folder as well. Appends across launches; starts over
+// past 4 MiB. If the folder is not writable by the app user, create run.log
+// once with mode 666 over SSH.
+static void redirect_output_to_app_log(void)
+{
+    const char *path = APP_DIR "/run.log";
+    struct stat st;
+    int flags = O_WRONLY | O_CREAT | O_APPEND;
+    if (stat(path, &st) == 0 && st.st_size > 4 * 1024 * 1024)
+        flags |= O_TRUNC;
+    int fd = open(path, flags, 0666);
+    if (fd < 0) return;
+    fflush(stdout);
+    fflush(stderr);
+    dup2(fd, STDOUT_FILENO);
+    dup2(fd, STDERR_FILENO);
+    close(fd);
+    setvbuf(stdout, NULL, _IOLBF, 0);
 }
 
 // ── Reconnect decision ────────────────────────────────────────────────────────
@@ -959,6 +1052,7 @@ int main(int argc, char *argv[])
 
     /* ===== REQUIRED WEBOS SS4S ENV SETUP ===== */
     chdir("/media/developer/apps/usr/palm/applications/org.homebrew.chiaki");
+    redirect_output_to_app_log();
     setenv("SS4S_CONFIG_FILE", "./lib/ss4s_modules.ini", 1);
     // SS4S_MODULE is set after config load — auto-detection picks ndl-webos4 or ndl-webos5.
     setenv("SS4S_APP_ID",      "org.homebrew.chiaki",    1);
@@ -990,6 +1084,7 @@ int main(int argc, char *argv[])
 
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
+    install_crash_handler();
 
 
     // ── Load config ──────────────────────────────────────────────────────────
@@ -1012,12 +1107,7 @@ int main(int argc, char *argv[])
     // ── SS4S module auto-detection ───────────────────────────────────────────
     // If config says "auto" (the default), detect the webOS version now and
     // replace with the appropriate module name before anything touches SS4S.
-    if (cfg.ss4s_module && strcmp(cfg.ss4s_module, "auto") == 0) {
-        free(cfg.ss4s_module);
-        cfg.ss4s_module = strdup(detect_webos_ss4s_module());
-    }
-    // SS4S reads SS4S_MODULE from the environment internally — keep it in sync.
-    setenv("SS4S_MODULE", cfg.ss4s_module, 1);
+    resolve_ss4s_module(&cfg);
     app_log_always("[APP] SS4S module: %s\n", cfg.ss4s_module);
 
     // ── SSL / cURL init ──────────────────────────────────────────────────────
@@ -1145,10 +1235,14 @@ int main(int argc, char *argv[])
         goto cleanup_sdl;
 
     // ── SS4S init ─────────────────────────────────────────────────────────────
-    app_log("[APP] Initialising SS4S (module: %s)\n", cfg.ss4s_module);
+    // The launcher UI reloads config.json on Connect: resolve "auto" again.
+    resolve_ss4s_module(&cfg);
+    app_log_always("[APP] Initialising SS4S (module: %s, audio: %s)\n",
+                   cfg.ss4s_module, cfg.audio_codec);
     SS4S_Config ss4s_cfg = {
         .audioDriver = cfg.ss4s_module,
         .videoDriver = cfg.ss4s_module,
+        .loggingFunction = ss4s_log_cb,
     };
     SS4S_Init(argc, argv, &ss4s_cfg);
     SS4S_PostInit(argc, argv);
@@ -1226,7 +1320,8 @@ int main(int argc, char *argv[])
     }
     app_log("[APP] video_init OK\n");
 
-    AudioContext *audio_ctx = audio_init(ss4s_player);
+    AudioContext *audio_ctx = audio_init(ss4s_player,
+                                         cfg.audio_codec && strcmp(cfg.audio_codec, "opus") == 0);
     if (!audio_ctx)
     {
         app_log("[APP] audio_init failed\n");

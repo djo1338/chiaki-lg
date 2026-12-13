@@ -15,6 +15,7 @@ typedef struct {
     bool     hw_decode;
     char    *video_codec;       // "h265" (default), "h265_hdr" (PS5 HDR/HEVC), or "h264"
     int      audio_volume;
+    char    *audio_codec;       // "pcm" (default: Opus decoded in the app) or "opus" (raw passthrough to NDL)
     bool     wakeup;
     char    *ps5_mac;
     int      wakeup_delay_ms;

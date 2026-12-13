@@ -88,6 +88,12 @@ int config_load(AppConfig *cfg, const char *path)
     cfg->video_fps        = json_get_int(root,  "video_fps",        60);
     cfg->video_bitrate    = json_get_int(root,  "video_bitrate",    15000);
     cfg->audio_volume     = json_get_int(root,  "audio_volume",     100);
+    cfg->audio_codec      = json_get_str(root,  "audio_codec");
+    if (!cfg->audio_codec || strcmp(cfg->audio_codec, "opus") != 0) {
+        // Anything but "opus" means PCM: raw Opus crashes NDL on webOS 11.
+        free(cfg->audio_codec);
+        cfg->audio_codec = strdup("pcm");
+    }
     cfg->ps5              = json_get_bool(root, "ps5",              true);
     cfg->hw_decode        = json_get_bool(root, "hw_decode",        false);
     cfg->video_codec      = json_get_str(root,  "video_codec");
@@ -144,13 +150,13 @@ int config_load(AppConfig *cfg, const char *path)
     json_object_put(root);
 
     fprintf(stderr, "[CONFIG] Loaded: host=%s ps5=%d %dx%d@%dfps %dkbps "
-            "wakeup=%d psn_wakeup=%s sleep_on_exit=%d log_level=0x%x\n",
+            "wakeup=%d psn_wakeup=%s sleep_on_exit=%d log_level=0x%x audio_codec=%s\n",
             cfg->host ? cfg->host : "(null)", cfg->ps5,
             cfg->video_width, cfg->video_height,
             cfg->video_fps, cfg->video_bitrate,
             cfg->wakeup,
             cfg->psn_refresh_token ? "YES" : "NO",
-            cfg->sleep_on_exit, cfg->log_level);
+            cfg->sleep_on_exit, cfg->log_level, cfg->audio_codec);
     return 0;
 }
 
@@ -163,6 +169,7 @@ void config_free(AppConfig *cfg)
     free(cfg->ps5_mac);
     free(cfg->ss4s_module);
     free(cfg->video_codec);
+    free(cfg->audio_codec);
     free(cfg->psn_refresh_token);
     memset(cfg, 0, sizeof(*cfg));
 }
