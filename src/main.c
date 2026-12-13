@@ -143,6 +143,7 @@ static void session_event_cb(ChiakiEvent *event, void *user)
             (const uint8_t *)"0000", 4);
         break;
     case CHIAKI_EVENT_RUMBLE:
+        input_rumble((InputContext *)user, event->rumble.left, event->rumble.right);
         break;
     case CHIAKI_EVENT_QUIT:
         // Log the reason so we can diagnose what triggered the disconnect.
@@ -1512,7 +1513,7 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        chiaki_session_set_event_cb(&g_session, session_event_cb, NULL);
+        chiaki_session_set_event_cb(&g_session, session_event_cb, input_ctx);
         chiaki_session_set_video_sample_cb(&g_session,
             video_sample_cb, video_ctx);
         app_log("[APP] Video callback registered\n");
@@ -1691,6 +1692,7 @@ int main(int argc, char *argv[])
         app_log_always("[APP] Stopping session (reason=%d)\n", (int)g_quit_reason);
         chiaki_session_stop(&g_session);
         chiaki_session_join(&g_session);
+        input_rumble(input_ctx, 0, 0);   // a late rumble event may have arrived before the join
         chiaki_session_fini(&g_session);
 
         // ── Reconnect decision ────────────────────────────────────────────────

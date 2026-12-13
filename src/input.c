@@ -87,6 +87,8 @@ typedef struct {
     int  abs_min[ABS_CNT];
     int  abs_max[ABS_CNT];
     ChordState chord;
+    bool    ff_ok;   // FF_RUMBLE supported and the node is open read-write
+    int16_t ff_id;   // uploaded rumble effect id, -1 if none yet
     bool is_ps;      // Sony pad (DualShock 4 / DualSense): face buttons are physically labelled
     int  ps_layout;  // 0 = legacy (unknown), 1 = triggers on ABS_RX/RY, 2 = triggers on ABS_Z/RZ
 } GamepadDev;
@@ -119,6 +121,10 @@ struct InputContext {
 
     GamepadDev    pads[MAX_GAMEPADS];
     int           num_pads;
+
+    pthread_mutex_t ff_mutex;   // guards pad fds against close while rumbling
+    unsigned        rumble_events;
+    unsigned        rumble_errors;
 
     pthread_t     reader_thread;
     volatile bool running;
@@ -483,8 +489,11 @@ static void *evdev_reader(void *arg)
             if (n < 0) {
                 if (errno == EAGAIN || errno == EINTR) continue;
                 app_log("[INPUT] Gamepad %s disconnected\n", ctx->pads[i].path);
+                pthread_mutex_lock(&ctx->ff_mutex);
                 close(ctx->pads[i].fd);
                 ctx->pads[i].fd = -1;
+                ctx->pads[i].ff_ok = false;
+                pthread_mutex_unlock(&ctx->ff_mutex);
                 continue;
             }
             if (n != sizeof(ev)) continue;
@@ -585,7 +594,10 @@ static void open_gamepads(InputContext *ctx)
         char path[64];
         snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
 
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        // Read-write so force feedback (rumble) can be written; read-only otherwise.
+        bool rw = true;
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) { rw = false; fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
         if (fd < 0) continue;
 
         char devname[256] = {0};
@@ -649,6 +661,18 @@ static void open_gamepads(InputContext *ctx)
             app_log("[INPUT] EVIOCGRAB OK — exclusive control of \"%s\" (%s)\n",
                     devname, path);
         }
+
+        // Rumble: kernel force feedback (hid-playstation, xpad, ...) on the pad node.
+        uint8_t ffbits[(FF_MAX + 7) / 8];
+        memset(ffbits, 0, sizeof(ffbits));
+        bool has_rumble = ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ffbits)), ffbits) >= 0 &&
+                          EVDEV_BITS_TEST(ffbits, FF_RUMBLE);
+        pad->ff_ok = has_rumble && rw;
+        pad->ff_id = -1;
+        app_log_always("[INPUT] Rumble on \"%s\": %s\n", devname,
+                       pad->ff_ok ? "kernel force feedback" :
+                       !has_rumble ? "unavailable (no FF_RUMBLE)" :
+                                     "unavailable (node not writable)");
 
         snprintf(pad->path, sizeof(pad->path), "%s", path);
         pad->fd = fd;
@@ -718,6 +742,7 @@ InputContext *input_init(void)
 
     chiaki_controller_state_set_idle(&ctx->state);
     pthread_mutex_init(&ctx->state_mutex, NULL);
+    pthread_mutex_init(&ctx->ff_mutex, NULL);
     ctx->running = true;
     ctx->session = NULL;
 
@@ -727,9 +752,48 @@ InputContext *input_init(void)
     return ctx;
 }
 
+// Play (or update) the rumble effect on one pad. Caller holds ff_mutex.
+static bool pad_rumble(GamepadDev *pad, uint8_t left, uint8_t right)
+{
+    if (!left && !right) {
+        if (pad->ff_id < 0) return true;
+        struct input_event stop = { .type = EV_FF, .code = (uint16_t)pad->ff_id, .value = 0 };
+        return write(pad->fd, &stop, sizeof(stop)) == (ssize_t)sizeof(stop);
+    }
+    struct ff_effect eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.type = FF_RUMBLE;
+    eff.id = pad->ff_id;                               // -1: new effect, else update
+    eff.u.rumble.strong_magnitude = (uint16_t)(left * 257);   // low-frequency motor
+    eff.u.rumble.weak_magnitude   = (uint16_t)(right * 257);  // high-frequency motor
+    eff.replay.length = 5000;   // safety stop if no update arrives (as chiaki-ng's SDL path)
+    if (ioctl(pad->fd, EVIOCSFF, &eff) < 0) return false;
+    pad->ff_id = eff.id;
+    struct input_event play = { .type = EV_FF, .code = (uint16_t)pad->ff_id, .value = 1 };
+    return write(pad->fd, &play, sizeof(play)) == (ssize_t)sizeof(play);
+}
+
+void input_rumble(InputContext *ctx, uint8_t left, uint8_t right)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->ff_mutex);
+    unsigned n = ++ctx->rumble_events;
+    for (int i = 0; i < ctx->num_pads; i++) {
+        GamepadDev *pad = &ctx->pads[i];
+        if (pad->fd < 0 || !pad->ff_ok) continue;
+        if (!pad_rumble(pad, left, right) && ++ctx->rumble_errors <= 5)
+            app_log_always("[INPUT] Rumble write failed on %s: %s\n", pad->path, strerror(errno));
+    }
+    pthread_mutex_unlock(&ctx->ff_mutex);
+    if (n <= 3)
+        app_log("[INPUT] Rumble event #%u: left=%u right=%u\n", n, left, right);
+}
+
 void input_set_session(InputContext *ctx, ChiakiSession *session)
 {
-    if (ctx) ctx->session = session;
+    if (!ctx) return;
+    ctx->session = session;
+    if (!session) input_rumble(ctx, 0, 0);   // never leave a pad vibrating
 }
 
 void input_fini(InputContext *ctx)
@@ -737,6 +801,7 @@ void input_fini(InputContext *ctx)
     if (!ctx) return;
     ctx->running = false;
     pthread_join(ctx->reader_thread, NULL);
+    input_rumble(ctx, 0, 0);
     if (ctx->tp.fd >= 0) {
         ioctl(ctx->tp.fd, EVIOCGRAB, 0);
         close(ctx->tp.fd);
@@ -748,6 +813,7 @@ void input_fini(InputContext *ctx)
         }
     }
     pthread_mutex_destroy(&ctx->state_mutex);
+    pthread_mutex_destroy(&ctx->ff_mutex);
     free(ctx);
 }
 
