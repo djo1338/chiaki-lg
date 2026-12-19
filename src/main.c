@@ -145,6 +145,9 @@ static void session_event_cb(ChiakiEvent *event, void *user)
     case CHIAKI_EVENT_RUMBLE:
         input_rumble((InputContext *)user, event->rumble.left, event->rumble.right);
         break;
+    case CHIAKI_EVENT_HAPTIC_INTENSITY:
+        input_set_rumble_intensity((InputContext *)user, event->intensity);
+        break;
     case CHIAKI_EVENT_QUIT:
         // Log the reason so we can diagnose what triggered the disconnect.
         app_log_always("[APP] Session quit: reason=%d (%s) reason_str=%s\n",
@@ -1340,6 +1343,13 @@ int main(int argc, char *argv[])
     memset(&info, 0, sizeof(info));
     info.host = cfg.host;
     info.ps5  = cfg.ps5;
+    // Announce a DualSense, as chiaki-ng always does: declared as a DualShock 4,
+    // the PS5 sent no vibration at all (0.3.0). PS5 games then send vibration
+    // as a haptics stream, turned into rumble by input_haptics_frame().
+    info.enable_dualsense = cfg.ps5 && cfg.enable_dualsense;
+    input_set_dualsense(input_ctx, info.enable_dualsense);
+    app_log_always("[APP] Controller announced to the console: %s\n",
+                   info.enable_dualsense ? "DualSense (haptics -> rumble)" : "DualShock 4");
 
     size_t decoded_len;
 
@@ -1520,6 +1530,15 @@ int main(int argc, char *argv[])
 
         ChiakiAudioSink audio_sink = audio_make_sink(audio_ctx);
         chiaki_session_set_audio_sink(&g_session, &audio_sink);
+
+        if (info.enable_dualsense)
+        {
+            ChiakiAudioSink haptics_sink;
+            memset(&haptics_sink, 0, sizeof(haptics_sink));
+            haptics_sink.user     = input_ctx;
+            haptics_sink.frame_cb = input_haptics_frame;
+            chiaki_session_set_haptics_sink(&g_session, &haptics_sink);
+        }
         app_log("[APP] Audio sink registered: header_cb=%p frame_cb=%p user=%p\n",
                 (void *)audio_sink.header_cb,
                 (void *)audio_sink.frame_cb,
@@ -1692,7 +1711,7 @@ int main(int argc, char *argv[])
         app_log_always("[APP] Stopping session (reason=%d)\n", (int)g_quit_reason);
         chiaki_session_stop(&g_session);
         chiaki_session_join(&g_session);
-        input_rumble(input_ctx, 0, 0);   // a late rumble event may have arrived before the join
+        input_rumble_stop(input_ctx);   // a late rumble or haptics frame may have arrived before the join
         chiaki_session_fini(&g_session);
 
         // ── Reconnect decision ────────────────────────────────────────────────

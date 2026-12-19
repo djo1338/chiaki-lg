@@ -124,6 +124,7 @@ Most settings are managed through the in-app Settings screen. You can also edit 
 | `video_codec` | string | `"h265"` | `"h265"`, `"h265_hdr"`, or `"h264"` (PS4 always uses H.264). With `"h265_hdr"` the app sends HDR10 info to the TV once the picture starts; HDR must also be on in the PS5's video output settings |
 | `audio_volume` | int | `100` | Audio volume (0–100) |
 | `audio_codec` | string | `"pcm"` | `"pcm"`: Opus decoded in the app and sent to NDL as PCM (default, required on webOS 11). `"opus"`: raw Opus passthrough to NDL (v0.1.2 behaviour). |
+| `enable_dualsense` | bool | `true` | PS5 only. Announce the pad as a DualSense, as chiaki-ng does, so the console sends vibration: rumble events, plus the haptics stream of PS5 games, which the app turns into rumble on pads without haptic motors (DualShock 4 and others). `false` announces a DualShock 4 (0.3.0 behaviour; the PS5 then sent no vibration at all). |
 | `wakeup` | bool | `false` | Send wakeup packets before connecting |
 | `ps5_mac` | string | `""` | PS5 MAC address (used for Wake-on-LAN) |
 | `wakeup_delay_ms` | int | `60000` | Max time (ms) to wait for PS5 to wake |

@@ -55,6 +55,7 @@ static int config_write_defaults(const char *path)
         "  \"video_bitrate\": 15000,\n"
         "  \"video_codec\": \"h265\",\n"
         "  \"audio_volume\": 100,\n"
+        "  \"enable_dualsense\": true,\n"
         "  \"wakeup\": true,\n"
         "  \"ps5_mac\": \"\",\n"
         "  \"wakeup_delay_ms\": 60000,\n"
@@ -105,6 +106,7 @@ int config_load(AppConfig *cfg, const char *path)
     }
     cfg->ps5              = json_get_bool(root, "ps5",              true);
     cfg->hw_decode        = json_get_bool(root, "hw_decode",        false);
+    cfg->enable_dualsense = json_get_bool(root, "enable_dualsense", true);
     cfg->video_codec      = json_get_str(root,  "video_codec");
     cfg->wakeup           = json_get_bool(root, "wakeup",           true);
     cfg->ps5_mac          = json_get_str(root,  "ps5_mac");
@@ -159,13 +161,15 @@ int config_load(AppConfig *cfg, const char *path)
     json_object_put(root);
 
     fprintf(stderr, "[CONFIG] Loaded: host=%s ps5=%d %dx%d@%dfps %dkbps "
-            "wakeup=%d psn_wakeup=%s sleep_on_exit=%d log_level=0x%x audio_codec=%s\n",
+            "wakeup=%d psn_wakeup=%s sleep_on_exit=%d log_level=0x%x audio_codec=%s "
+            "enable_dualsense=%d\n",
             cfg->host ? cfg->host : "(null)", cfg->ps5,
             cfg->video_width, cfg->video_height,
             cfg->video_fps, cfg->video_bitrate,
             cfg->wakeup,
             cfg->psn_refresh_token ? "YES" : "NO",
-            cfg->sleep_on_exit, cfg->log_level, cfg->audio_codec);
+            cfg->sleep_on_exit, cfg->log_level, cfg->audio_codec,
+            cfg->enable_dualsense);
     return 0;
 }
 

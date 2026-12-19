@@ -101,11 +101,13 @@ typedef struct {
 // half as Select and the right half as Start).
 #define TP_SLOTS 2
 #define CHIAKI_TP_W 1920
-#define CHIAKI_TP_H 942
+#define CHIAKI_TP_H 942          // DualShock 4 touchpad height
+#define CHIAKI_TP_H_DUALSENSE 1080  // as chiaki-ng (0..1079) when a DualSense is announced
 
 typedef struct {
     int  fd;
     int  min_x, max_x, min_y, max_y;
+    int  out_h;                // chiaki touch Y range: CHIAKI_TP_H or CHIAKI_TP_H_DUALSENSE
     int  slot;                 // current MT slot (-1 = ignore)
     struct {
         bool active, has_x, has_y;
@@ -122,9 +124,19 @@ struct InputContext {
     GamepadDev    pads[MAX_GAMEPADS];
     int           num_pads;
 
-    pthread_mutex_t ff_mutex;   // guards pad fds against close while rumbling
-    unsigned        rumble_events;
+    pthread_mutex_t ff_mutex;   // guards pad fds against close while rumbling, and the fields below
+    unsigned        rumble_events;   // console rumble events this session
     unsigned        rumble_errors;
+    int             rumble_percent;  // PS5 vibration intensity: 100/50/33, -1 = Off
+
+    // DualSense haptics stream turned into rumble (see input_haptics_frame)
+    unsigned        haptic_frames;         // frames received this session
+    unsigned        haptic_frames_active;  // frames above the noise floor
+    unsigned        haptic_frames_invalid;
+    unsigned        haptic_updates;        // rumble updates sent from haptics
+    uint32_t        haptic_sum;            // strengths of the current window
+    unsigned        haptic_count;          // frames in the current window
+    bool            haptic_on;             // last haptic rumble update was non-zero
 
     pthread_t     reader_thread;
     volatile bool running;
@@ -394,7 +406,7 @@ static bool apply_touchpad_event(ChiakiControllerState *st, TouchpadDev *tp,
             }
             if (!tp->s[i].has_x || !tp->s[i].has_y) continue;
             uint16_t x = tp_scale(tp->s[i].x, tp->min_x, tp->max_x, CHIAKI_TP_W);
-            uint16_t y = tp_scale(tp->s[i].y, tp->min_y, tp->max_y, CHIAKI_TP_H);
+            uint16_t y = tp_scale(tp->s[i].y, tp->min_y, tp->max_y, tp->out_h);
             if (tp->s[i].cid < 0) tp->s[i].cid = chiaki_controller_state_start_touch(st, x, y);
             else                  chiaki_controller_state_set_touch_pos(st, (uint8_t)tp->s[i].cid, x, y);
             changed = true;
@@ -743,6 +755,8 @@ InputContext *input_init(void)
     chiaki_controller_state_set_idle(&ctx->state);
     pthread_mutex_init(&ctx->state_mutex, NULL);
     pthread_mutex_init(&ctx->ff_mutex, NULL);
+    ctx->rumble_percent = 100;
+    ctx->tp.out_h = CHIAKI_TP_H;
     ctx->running = true;
     ctx->session = NULL;
 
@@ -752,10 +766,11 @@ InputContext *input_init(void)
     return ctx;
 }
 
-// Play (or update) the rumble effect on one pad. Caller holds ff_mutex.
-static bool pad_rumble(GamepadDev *pad, uint8_t left, uint8_t right)
+// Play (or update) the rumble effect on one pad. Magnitudes are 0-65535;
+// length_ms stops the motors if no update arrives. Caller holds ff_mutex.
+static bool pad_rumble(GamepadDev *pad, uint16_t strong, uint16_t weak, uint16_t length_ms)
 {
-    if (!left && !right) {
+    if (!strong && !weak) {
         if (pad->ff_id < 0) return true;
         struct input_event stop = { .type = EV_FF, .code = (uint16_t)pad->ff_id, .value = 0 };
         return write(pad->fd, &stop, sizeof(stop)) == (ssize_t)sizeof(stop);
@@ -763,14 +778,25 @@ static bool pad_rumble(GamepadDev *pad, uint8_t left, uint8_t right)
     struct ff_effect eff;
     memset(&eff, 0, sizeof(eff));
     eff.type = FF_RUMBLE;
-    eff.id = pad->ff_id;                               // -1: new effect, else update
-    eff.u.rumble.strong_magnitude = (uint16_t)(left * 257);   // low-frequency motor
-    eff.u.rumble.weak_magnitude   = (uint16_t)(right * 257);  // high-frequency motor
-    eff.replay.length = 5000;   // safety stop if no update arrives (as chiaki-ng's SDL path)
+    eff.id = pad->ff_id;                         // -1: new effect, else update
+    eff.u.rumble.strong_magnitude = strong;      // low-frequency motor
+    eff.u.rumble.weak_magnitude   = weak;        // high-frequency motor
+    eff.replay.length = length_ms;
     if (ioctl(pad->fd, EVIOCSFF, &eff) < 0) return false;
     pad->ff_id = eff.id;
     struct input_event play = { .type = EV_FF, .code = (uint16_t)pad->ff_id, .value = 1 };
     return write(pad->fd, &play, sizeof(play)) == (ssize_t)sizeof(play);
+}
+
+// Send one rumble value to every pad with force feedback. Caller holds ff_mutex.
+static void rumble_all(InputContext *ctx, uint16_t strong, uint16_t weak, uint16_t length_ms)
+{
+    for (int i = 0; i < ctx->num_pads; i++) {
+        GamepadDev *pad = &ctx->pads[i];
+        if (pad->fd < 0 || !pad->ff_ok) continue;
+        if (!pad_rumble(pad, strong, weak, length_ms) && ++ctx->rumble_errors <= 5)
+            app_log_always("[INPUT] Rumble write failed on %s: %s\n", pad->path, strerror(errno));
+    }
 }
 
 void input_rumble(InputContext *ctx, uint8_t left, uint8_t right)
@@ -778,22 +804,139 @@ void input_rumble(InputContext *ctx, uint8_t left, uint8_t right)
     if (!ctx) return;
     pthread_mutex_lock(&ctx->ff_mutex);
     unsigned n = ++ctx->rumble_events;
-    for (int i = 0; i < ctx->num_pads; i++) {
-        GamepadDev *pad = &ctx->pads[i];
-        if (pad->fd < 0 || !pad->ff_ok) continue;
-        if (!pad_rumble(pad, left, right) && ++ctx->rumble_errors <= 5)
-            app_log_always("[INPUT] Rumble write failed on %s: %s\n", pad->path, strerror(errno));
+    int percent = ctx->rumble_percent;
+    if (percent >= 0) {
+        // As chiaki-ng for non-DualSense pads: scale by the PS5 intensity,
+        // 5 s safety stop (the console sends 0/0 to stop).
+        uint16_t strong = (uint16_t)((left  * percent / 100) * 257);
+        uint16_t weak   = (uint16_t)((right * percent / 100) * 257);
+        rumble_all(ctx, strong, weak, 5000);
     }
     pthread_mutex_unlock(&ctx->ff_mutex);
     if (n <= 3)
-        app_log("[INPUT] Rumble event #%u: left=%u right=%u\n", n, left, right);
+        app_log("[INPUT] Rumble event #%u: left=%u right=%u%s\n", n, left, right,
+                percent < 0 ? " (ignored: PS5 vibration intensity is Off)" : "");
+}
+
+void input_rumble_stop(InputContext *ctx)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->ff_mutex);
+    rumble_all(ctx, 0, 0, 0);
+    ctx->haptic_on = false;
+    pthread_mutex_unlock(&ctx->ff_mutex);
+}
+
+void input_set_rumble_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity intensity)
+{
+    if (!ctx) return;
+    int percent;
+    switch (intensity) {
+    case Off:    percent = -1;  break;
+    case Weak:   percent = 33;  break;
+    case Medium: percent = 50;  break;
+    default:     percent = 100; break;   // Strong
+    }
+    pthread_mutex_lock(&ctx->ff_mutex);
+    ctx->rumble_percent = percent;
+    pthread_mutex_unlock(&ctx->ff_mutex);
+    app_log_always("[INPUT] PS5 vibration intensity: %s\n",
+                   percent < 0 ? "off" : percent == 33 ? "weak" : percent == 50 ? "medium" : "strong");
+}
+
+// ── DualSense haptics stream → rumble ────────────────────────────────────────
+// With DualSense features on, PS5 games send their vibration as a haptic audio
+// stream (16-bit stereo PCM at 3000 Hz, 10 ms per frame) instead of rumble
+// events. A DualShock 4 has no voice-coil actuators, so we turn the stream into
+// rumble the way chiaki-ng does for pads that are not DualSense
+// (StreamSession::PushHapticsFrame and ConnectRumbleHaptics, "Normal"
+// intensity): mean absolute amplitude x2 per frame, noise floor 100, at least
+// 512 once on, averaged over 3 frames (30 ms), same value on both motors.
+#define HAPTIC_RUMBLE_NOISE_FLOOR  100
+#define HAPTIC_RUMBLE_MIN          (1 << 9)
+#define HAPTIC_FRAMES_PER_RUMBLE   3
+#define HAPTIC_RUMBLE_LENGTH_MS    200   // motors stop by themselves if the stream goes quiet
+
+static uint16_t haptic_frame_strength(const uint8_t *buf, size_t buf_size)
+{
+    size_t n = buf_size / 4;
+    uint64_t suml = 0, sumr = 0;
+    for (size_t i = 0; i < n; i++) {
+        int16_t l, r;
+        memcpy(&l, buf + i * 4, sizeof(l));
+        memcpy(&r, buf + i * 4 + 2, sizeof(r));
+        suml += (uint64_t)abs(l) * 2;
+        sumr += (uint64_t)abs(r) * 2;
+    }
+    uint64_t left = suml / n, right = sumr / n;
+    if (left  <= HAPTIC_RUMBLE_NOISE_FLOOR) left  = 0;
+    if (right <= HAPTIC_RUMBLE_NOISE_FLOOR) right = 0;
+    uint64_t s = left > right ? left : right;
+    if (!s) return 0;
+    if (s < HAPTIC_RUMBLE_MIN) s = HAPTIC_RUMBLE_MIN;
+    return s > 65535 ? 65535 : (uint16_t)s;
+}
+
+void input_haptics_frame(uint8_t *buf, size_t buf_size, void *user)
+{
+    InputContext *ctx = user;
+    if (!ctx) return;
+    bool valid = buf && buf_size >= 4 && buf_size % 4 == 0;
+    uint16_t s = valid ? haptic_frame_strength(buf, buf_size) : 0;
+
+    pthread_mutex_lock(&ctx->ff_mutex);
+    bool first = ctx->haptic_frames++ == 0;
+    if (!valid) {
+        ctx->haptic_frames_invalid++;
+        pthread_mutex_unlock(&ctx->ff_mutex);
+        if (first) app_log_always("[INPUT] Haptics: first frame has an invalid size (%zu bytes)\n", buf_size);
+        return;
+    }
+    if (s) ctx->haptic_frames_active++;
+    ctx->haptic_sum += s;
+    if (++ctx->haptic_count >= HAPTIC_FRAMES_PER_RUMBLE) {
+        uint16_t strength = (uint16_t)(ctx->haptic_sum / HAPTIC_FRAMES_PER_RUMBLE);
+        ctx->haptic_sum = 0;
+        ctx->haptic_count = 0;
+        if (strength || ctx->haptic_on) {
+            rumble_all(ctx, strength, strength, HAPTIC_RUMBLE_LENGTH_MS);
+            ctx->haptic_updates++;
+        }
+        ctx->haptic_on = strength > 0;
+    }
+    pthread_mutex_unlock(&ctx->ff_mutex);
+    if (first)
+        app_log_always("[INPUT] Haptics: stream started (%zu-byte frames)\n", buf_size);
+}
+
+void input_set_dualsense(InputContext *ctx, bool dualsense)
+{
+    if (!ctx) return;
+    ctx->tp.out_h = dualsense ? CHIAKI_TP_H_DUALSENSE : CHIAKI_TP_H;
 }
 
 void input_set_session(InputContext *ctx, ChiakiSession *session)
 {
     if (!ctx) return;
     ctx->session = session;
-    if (!session) input_rumble(ctx, 0, 0);   // never leave a pad vibrating
+    if (session) return;
+    input_rumble_stop(ctx);   // never leave a pad vibrating
+
+    // One line per session, to tell from run.log what the console sent.
+    pthread_mutex_lock(&ctx->ff_mutex);
+    app_log_always("[INPUT] Vibration this session: %u rumble events, %u haptic frames "
+                   "(%u above noise, %u invalid) -> %u haptic rumble updates; "
+                   "%u write errors since launch\n",
+                   ctx->rumble_events, ctx->haptic_frames, ctx->haptic_frames_active,
+                   ctx->haptic_frames_invalid, ctx->haptic_updates, ctx->rumble_errors);
+    ctx->rumble_events = 0;
+    // A new stream connection starts at Strong and only reports changes.
+    ctx->rumble_percent = 100;
+    ctx->haptic_frames = ctx->haptic_frames_active = ctx->haptic_frames_invalid = 0;
+    ctx->haptic_updates = 0;
+    ctx->haptic_sum = 0;
+    ctx->haptic_count = 0;
+    pthread_mutex_unlock(&ctx->ff_mutex);
 }
 
 void input_fini(InputContext *ctx)
@@ -801,7 +944,7 @@ void input_fini(InputContext *ctx)
     if (!ctx) return;
     ctx->running = false;
     pthread_join(ctx->reader_thread, NULL);
-    input_rumble(ctx, 0, 0);
+    input_rumble_stop(ctx);
     if (ctx->tp.fd >= 0) {
         ioctl(ctx->tp.fd, EVIOCGRAB, 0);
         close(ctx->tp.fd);
